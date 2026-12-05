@@ -1,0 +1,1 @@
+"""Barebones modular trading base."""

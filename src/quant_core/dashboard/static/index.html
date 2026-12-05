@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Quant Core — Barebones Dashboard</title>
+  <style>
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0f1117; color: #e6edf3; padding: 20px; }
+    h1 { margin: 0 0 12px; font-size: 20px; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 12px; }
+    .label { color: #8b949e; font-size: 12px; }
+    .val { font-size: 22px; font-weight: 600; margin-top: 4px; }
+    #chart { height: 280px; background: #161b22; border: 1px solid #30363d; border-radius: 8px; margin-bottom: 18px; }
+    table { width: 100%; border-collapse: collapse; background: #161b22; border: 1px solid #30363d; margin-bottom: 18px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #21262d; font-size: 13px; }
+    th { color: #8b949e; }
+  </style>
+  <script src="/static/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+  <h1>Quant Core — Barebones Modular Dashboard</h1>
+  <div class="cards">
+    <div class="card"><div class="label">Equity</div><div class="val" id="equity">$0.00</div></div>
+    <div class="card"><div class="label">Cash</div><div class="val" id="cash">$0.00</div></div>
+    <div class="card"><div class="label">Market Value</div><div class="val" id="mv">$0.00</div></div>
+    <div class="card"><div class="label">Open Positions</div><div class="val" id="pos-count">0</div></div>
+  </div>
+  <div id="chart"></div>
+  <table>
+    <thead><tr><th>Symbol</th><th>Qty</th><th>Avg Entry</th><th>Realized PnL</th></tr></thead>
+    <tbody id="positions-body"></tbody>
+  </table>
+  <table>
+    <thead><tr><th>Time (UTC)</th><th>Symbol</th><th>Side</th><th>Qty</th><th>Fill</th><th>Status</th><th>Reason</th></tr></thead>
+    <tbody id="fills-body"></tbody>
+  </table>
+  <script>
+    const chartEl = document.getElementById('chart');
+    const chart = LightweightCharts.createChart(chartEl, {
+      layout: { background: { color: '#161b22' }, textColor: '#c9d1d9' },
+      grid: { vertLines: { color: '#21262d' }, horzLines: { color: '#21262d' } },
+      width: chartEl.clientWidth, height: 280,
+    });
+    const series = chart.addSeries ? chart.addSeries(LightweightCharts.LineSeries, { color: '#58a6ff' }) : chart.addLineSeries({ color: '#58a6ff' });
+
+    async function refresh() {
+      const res = await fetch('/api/snapshot');
+      const d = await res.json();
+      const a = d.account || {};
+      document.getElementById('equity').textContent = '$' + Number(a.equity || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      document.getElementById('cash').textContent = '$' + Number(a.cash || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      document.getElementById('mv').textContent = '$' + Number(a.market_value || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      const pos = d.positions || [];
+      document.getElementById('pos-count').textContent = String(pos.length);
+      document.getElementById('positions-body').innerHTML = pos.map(p =>
+        `<tr><td>${p.symbol}</td><td>${p.qty}</td><td>$${Number(p.avg_entry_price).toFixed(2)}</td><td>$${Number(p.realized_pnl).toFixed(2)}</td></tr>`
+      ).join('') || '<tr><td colspan="4">No open positions</td></tr>';
+      const fills = d.recent_fills || [];
+      document.getElementById('fills-body').innerHTML = fills.map(f =>
+        `<tr><td>${f.ts_utc}</td><td>${f.symbol}</td><td>${f.side}</td><td>${f.qty}</td><td>${f.fill_price ?? '-'}</td><td>${f.status}</td><td>${f.reason || ''}</td></tr>`
+      ).join('') || '<tr><td colspan="7">No fills recorded yet</td></tr>';
+      const pts = (d.equity_curve || []).map(p => ({ time: Math.floor(new Date(p.ts_utc).getTime() / 1000), value: Number(p.equity) }));
+      if (pts.length) series.setData(pts);
+    }
+    refresh();
+    setInterval(refresh, 5000);
+  </script>
+</body>
+</html>

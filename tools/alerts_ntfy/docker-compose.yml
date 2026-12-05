@@ -1,0 +1,20 @@
+services:
+  ntfy:
+    image: binwiederhier/ntfy:latest
+    container_name: quant-core-ntfy
+    command: ["serve"]
+    environment:
+      - TZ=UTC
+      - NTFY_BASE_URL=http://127.0.0.1:8090
+      - NTFY_CACHE_FILE=/var/cache/ntfy/cache.db
+      - NTFY_ATTACHMENT_CACHE_DIR=/var/cache/ntfy/attachments
+      - NTFY_AUTH_DEFAULT_ACCESS=deny-all
+    ports:
+      # Bind strictly to localhost (or replace with your Tailscale IP) for zero public exposure
+      - "127.0.0.1:8090:80"
+    volumes:
+      - ntfy_cache:/var/cache/ntfy
+    restart: unless-stopped
+
+volumes:
+  ntfy_cache:
