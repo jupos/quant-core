@@ -8,10 +8,13 @@ Free API quotas:
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
 import httpx
+
+from quant_core.core.storage import atomic_write_json
 
 OPENFIGI_URL = "https://api.openfigi.com/v3/mapping"
 
@@ -22,10 +25,16 @@ class OpenFigiResolver:
         api_key: str = "",
         cache_path: Path | None = None,
         timeout: float = 15.0,
+        batch_delay_sec: float | None = None,
     ) -> None:
         self.api_key = api_key
         self.cache_path = cache_path
         self.timeout = timeout
+        self.batch_delay_sec = (
+            float(batch_delay_sec)
+            if batch_delay_sec is not None
+            else (0.25 if api_key else 2.5)
+        )
         self._cache: dict[str, dict[str, Any]] = self._load_cache()
 
     def _load_cache(self) -> dict[str, dict[str, Any]]:
@@ -38,8 +47,7 @@ class OpenFigiResolver:
 
     def _save_cache(self) -> None:
         if self.cache_path:
-            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            self.cache_path.write_text(json.dumps(self._cache, indent=2), encoding="utf-8")
+            atomic_write_json(self.cache_path, self._cache)
 
     def resolve_tickers(
         self,
@@ -57,6 +65,8 @@ class OpenFigiResolver:
 
             with httpx.Client(timeout=self.timeout, headers=headers) as client:
                 for i in range(0, len(missing), batch_size):
+                    if i > 0 and self.batch_delay_sec > 0:
+                        time.sleep(self.batch_delay_sec)
                     chunk = missing[i : i + batch_size]
                     jobs = [
                         {

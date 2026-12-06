@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from enum import StrEnum
 from zoneinfo import ZoneInfo
 
@@ -54,4 +54,5 @@ def get_session_info(ts_utc: datetime | None = None) -> SessionInfo:
         return SessionInfo(now_utc, now_et, now_et.date(), MarketSession.PREMARKET, True, True, True)
     if time(16, 0) <= t < time(20, 0):
         return SessionInfo(now_utc, now_et, now_et.date(), MarketSession.AFTERHOURS, True, True, True)
-    return SessionInfo(now_utc, now_et, now_et.date(), MarketSession.OVERNIGHT, True, True, True)
+    trade_date = now_et.date() + timedelta(days=1) if t >= time(21, 0) else now_et.date()
+    return SessionInfo(now_utc, now_et, trade_date, MarketSession.OVERNIGHT, True, True, True)

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import json
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pandas as pd
 import pytest
 
 from quant_core.core.models import AlertEvent, Quote
@@ -139,3 +141,167 @@ def test_tool6_quantstats_offline_html_tearsheet(tmp_path: Path) -> None:
     html = out.read_text(encoding="utf-8")
     assert "Quant Core" in html
     assert "Sharpe" in html
+
+
+def test_tool1_alpaca_sip_pagination_and_session_trade_date() -> None:
+    sip = AlpacaHistoricalSipClient("k", "s", enforce_free_sip_delay=False)
+    start = datetime(2026, 12, 7, 14, 0, tzinfo=timezone.utc)
+    end = datetime(2026, 12, 8, 4, 0, tzinfo=timezone.utc)
+
+    # Multi-page quotes pagination + max_pages safety cap
+    p1_q = MagicMock()
+    p1_q.json.return_value = {
+        "quotes": {"SPY": [{"t": "2026-12-07T15:00:00Z", "bp": 599.0, "ap": 599.1}]},
+        "next_page_token": "tok_page_2",
+    }
+    p2_q = MagicMock()
+    p2_q.json.return_value = {
+        "quotes": {"SPY": [{"t": "2026-12-07T15:01:00Z", "bp": 599.2, "ap": 599.3}]},
+        "next_page_token": None,
+    }
+    with patch("tools.market_data_sip_tiingo.alpaca_sip.httpx.Client") as mock_cls:
+        mock_get = mock_cls.return_value.__enter__.return_value.get
+        mock_get.side_effect = [p1_q, p2_q]
+        quotes = sip.fetch_historical_quotes(["SPY"], start, end, max_pages=5)
+    assert len(quotes) == 2
+    assert mock_get.call_count == 2
+    assert mock_get.call_args_list[1].kwargs["params"]["page_token"] == "tok_page_2"
+
+    # Multi-page bars pagination + session trade_date convention (afterhours vs overnight T+1)
+    p1_b = MagicMock()
+    p1_b.json.return_value = {
+        "bars": {
+            # Mon 2026-12-07 19:30 ET = 2026-12-08 00:30 UTC -> trade_date must be Dec 7 (afterhours)
+            "SPY": [{"t": "2026-12-08T00:30:00Z", "o": 600, "h": 601, "l": 599, "c": 600.5, "v": 1000}]
+        },
+        "next_page_token": "bar_tok_2",
+    }
+    p2_b = MagicMock()
+    p2_b.json.return_value = {
+        "bars": {
+            # Mon 2026-12-07 21:30 ET = 2026-12-08 02:30 UTC -> trade_date must be Dec 8 (overnight T+1)
+            "SPY": [{"t": "2026-12-08T02:30:00Z", "o": 601, "h": 602, "l": 600, "c": 601.5, "v": 500}]
+        },
+        "next_page_token": None,
+    }
+    with patch("tools.market_data_sip_tiingo.alpaca_sip.httpx.Client") as mock_cls:
+        mock_get = mock_cls.return_value.__enter__.return_value.get
+        mock_get.side_effect = [p1_b, p2_b]
+        bars = sip.fetch_bars(["SPY"], start, end, max_pages=5)
+    assert len(bars) == 2
+    assert bars[0].trade_date == date(2026, 12, 7)
+    assert bars[1].trade_date == date(2026, 12, 8)
+
+    # max_pages=1 safety cap stops after page 1 even when next_page_token is present
+    with patch("tools.market_data_sip_tiingo.alpaca_sip.httpx.Client") as mock_cls:
+        mock_get = mock_cls.return_value.__enter__.return_value.get
+        mock_get.side_effect = [p1_b, p2_b]
+        capped = sip.fetch_bars(["SPY"], start, end, max_pages=1)
+    assert len(capped) == 1
+    assert mock_get.call_count == 1
+
+
+def test_tool3_edgar_datetime_input_and_scans_beyond_100() -> None:
+    # datetime filing_date handled cleanly before date check
+    raw = [
+        {
+            "symbol": "AAPL",
+            "form": "8-K",
+            "filing_date": datetime(2023, 4, 23, 14, 30, tzinfo=timezone.utc),
+            "items": ["1.03"],
+        }
+    ]
+    pit = PitEdgarClient.filter_point_in_time(raw, as_of_date=date(2023, 5, 1), lookback_days=30)
+    assert len(pit) == 1
+    assert pit[0]["filing_date"] == date(2023, 4, 23)
+    assert pit[0]["distress_flag"] is True
+
+    # Scans beyond 100 recent filings and breaks once fdate < start
+    forms = ["S-8"] * 120 + ["8-K"] + ["8-K"] * 20
+    dates = ["2023-05-15"] * 120 + ["2023-04-20"] + ["2023-01-01"] * 20
+    items = [[] for _ in range(120)] + [["3.01"]] + [[] for _ in range(20)]
+    acc = [f"000-{i:04d}" for i in range(len(forms))]
+
+    tickers_resp = MagicMock()
+    tickers_resp.json.return_value = {"0": {"ticker": "AAPL", "cik_str": 320193}}
+    sub_resp = MagicMock(status_code=200)
+    sub_resp.json.return_value = {
+        "filings": {
+            "recent": {"form": forms, "filingDate": dates, "items": items, "accessionNumber": acc}
+        }
+    }
+    client = PitEdgarClient("QuantCoreTest/0.1 ops@example.com")
+    with (
+        patch.object(client, "_pace"),
+        patch("tools.filings_edgar.pit_edgar.httpx.Client") as mock_cls,
+    ):
+        mock_cls.return_value.__enter__.return_value.get.side_effect = [tickers_resp, sub_resp]
+        events = client.fetch_pit_events(["AAPL"], as_of_date=date(2023, 5, 1), lookback_days=30)
+    assert len(events) == 1
+    assert events[0]["filing_date"] == date(2023, 4, 20)
+    assert events[0]["distress_flag"] is True
+
+
+def test_tool4_openfigi_atomic_cache_and_batch_pacing(tmp_path: Path) -> None:
+    cache_file = tmp_path / "openfigi_cache.json"
+    tickers = [f"T{i:02d}" for i in range(12)]  # 2 batches when anonymous (10 + 2)
+    resolver = OpenFigiResolver(api_key="", cache_path=cache_file, batch_delay_sec=0.01)
+
+    def fake_post(url, json=None):
+        resp = MagicMock()
+        resp.json.return_value = [
+            {
+                "data": [
+                    {
+                        "figi": f"FIGI_{job['idValue']}",
+                        "compositeFIGI": f"COMP_{job['idValue']}",
+                        "shareClassFIGI": f"SC_{job['idValue']}",
+                        "name": job["idValue"],
+                        "securityType2": "Common Stock",
+                    }
+                ]
+            }
+            for job in json
+        ]
+        return resp
+
+    with (
+        patch("tools.symbology_openfigi.resolver.time.sleep") as mock_sleep,
+        patch("tools.symbology_openfigi.resolver.httpx.Client") as mock_cls,
+    ):
+        mock_cls.return_value.__enter__.return_value.post.side_effect = fake_post
+        resolved = resolver.resolve_tickers(tickers)
+
+    assert len(resolved) == 12
+    assert mock_sleep.call_count == 1
+    assert cache_file.exists()
+    assert list(tmp_path.glob("*.tmp")) == []
+    saved = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert saved["T00"]["figi"] == "FIGI_T00"
+    assert saved["T11"]["figi"] == "FIGI_T11"
+
+
+def test_tool5_nautilus_naive_ts_utc_normalized_to_utc(tmp_path: Path) -> None:
+    pq = tmp_path / "l1_naive_vs_aware.parquet"
+    naive_ts = datetime(2026, 12, 4, 15, 0, 0)
+    aware_ts = datetime(2026, 12, 4, 15, 0, 0, tzinfo=timezone.utc)
+    export_quotes_to_parquet(
+        [
+            Quote("SPY", naive_ts, 599.9, 600.0, 10, 10, "test"),
+            Quote("SPY", aware_ts, 599.9, 600.0, 10, 10, "test"),
+        ],
+        pq,
+    )
+    df = pd.read_parquet(pq)
+    assert len(df) == 2
+    assert int(df.iloc[0]["ts_event_ns"]) == int(df.iloc[1]["ts_event_ns"])
+
+
+def test_tool6_quantstats_html_fallback_escapes_title(tmp_path: Path) -> None:
+    exporter = OfflineTearsheetExporter()
+    rets = {date(2026, 11, 2) + timedelta(days=i): 0.001 for i in range(5)}
+    with patch.object(OfflineTearsheetExporter, "has_quantstats", return_value=False):
+        out = exporter.generate(rets, tmp_path / "xss.html", title="<script>alert(1)</script>")
+    html_text = out.read_text(encoding="utf-8")
+    assert "<script>alert(1)</script>" not in html_text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_text

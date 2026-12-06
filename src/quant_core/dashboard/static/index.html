@@ -6,7 +6,10 @@
   <title>Quant Core — Barebones Dashboard</title>
   <style>
     body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0f1117; color: #e6edf3; padding: 20px; }
-    h1 { margin: 0 0 12px; font-size: 20px; }
+    h1 { margin: 0 0 12px; font-size: 20px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .badge { font-size: 12px; font-weight: 600; padding: 3px 8px; border-radius: 999px; border: 1px solid #30363d; }
+    .badge.fresh { background: #132a1d; color: #3fb950; border-color: #238636; }
+    .badge.stale { background: #3b1d1d; color: #ff7b72; border-color: #da3633; }
     .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 18px; }
     .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 12px; }
     .label { color: #8b949e; font-size: 12px; }
@@ -19,7 +22,10 @@
   <script src="/static/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
-  <h1>Quant Core — Barebones Modular Dashboard</h1>
+  <h1>
+    <span>Quant Core — Barebones Modular Dashboard</span>
+    <span id="stale-badge" class="badge stale">CONNECTING...</span>
+  </h1>
   <div class="cards">
     <div class="card"><div class="label">Equity</div><div class="val" id="equity">$0.00</div></div>
     <div class="card"><div class="label">Cash</div><div class="val" id="cash">$0.00</div></div>
@@ -44,24 +50,62 @@
     });
     const series = chart.addSeries ? chart.addSeries(LightweightCharts.LineSeries, { color: '#58a6ff' }) : chart.addLineSeries({ color: '#58a6ff' });
 
+    function escHtml(v) {
+      return String(v ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function setBadge(isStale, text) {
+      const badge = document.getElementById('stale-badge');
+      badge.className = 'badge ' + (isStale ? 'stale' : 'fresh');
+      badge.textContent = text;
+    }
+
     async function refresh() {
-      const res = await fetch('/api/snapshot');
-      const d = await res.json();
-      const a = d.account || {};
-      document.getElementById('equity').textContent = '$' + Number(a.equity || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-      document.getElementById('cash').textContent = '$' + Number(a.cash || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-      document.getElementById('mv').textContent = '$' + Number(a.market_value || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-      const pos = d.positions || [];
-      document.getElementById('pos-count').textContent = String(pos.length);
-      document.getElementById('positions-body').innerHTML = pos.map(p =>
-        `<tr><td>${p.symbol}</td><td>${p.qty}</td><td>$${Number(p.avg_entry_price).toFixed(2)}</td><td>$${Number(p.realized_pnl).toFixed(2)}</td></tr>`
-      ).join('') || '<tr><td colspan="4">No open positions</td></tr>';
-      const fills = d.recent_fills || [];
-      document.getElementById('fills-body').innerHTML = fills.map(f =>
-        `<tr><td>${f.ts_utc}</td><td>${f.symbol}</td><td>${f.side}</td><td>${f.qty}</td><td>${f.fill_price ?? '-'}</td><td>${f.status}</td><td>${f.reason || ''}</td></tr>`
-      ).join('') || '<tr><td colspan="7">No fills recorded yet</td></tr>';
-      const pts = (d.equity_curve || []).map(p => ({ time: Math.floor(new Date(p.ts_utc).getTime() / 1000), value: Number(p.equity) }));
-      if (pts.length) series.setData(pts);
+      try {
+        const res = await fetch('/api/snapshot');
+        if (!res.ok) {
+          throw new Error('HTTP ' + res.status);
+        }
+        const d = await res.json();
+        const age = typeof d.snapshot_age_sec === 'number' ? Math.round(d.snapshot_age_sec) : null;
+        if (d.is_stale) {
+          setBadge(true, age !== null ? `STALE SNAPSHOT (${age}s ago)` : 'STALE / EMPTY SNAPSHOT');
+        } else {
+          setBadge(false, age !== null ? `LIVE (${age}s ago)` : 'LIVE');
+        }
+
+        const a = d.account || {};
+        document.getElementById('equity').textContent = '$' + Number(a.equity || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        document.getElementById('cash').textContent = '$' + Number(a.cash || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        document.getElementById('mv').textContent = '$' + Number(a.market_value || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        const pos = Array.isArray(d.positions) ? d.positions : [];
+        document.getElementById('pos-count').textContent = String(pos.length);
+        document.getElementById('positions-body').innerHTML = pos.map(p =>
+          `<tr><td>${escHtml(p.symbol)}</td><td>${escHtml(p.qty)}</td><td>$${escHtml(Number(p.avg_entry_price || 0).toFixed(2))}</td><td>$${escHtml(Number(p.realized_pnl || 0).toFixed(2))}</td></tr>`
+        ).join('') || '<tr><td colspan="4">No open positions</td></tr>';
+        const fills = Array.isArray(d.recent_fills) ? d.recent_fills : [];
+        document.getElementById('fills-body').innerHTML = fills.map(f =>
+          `<tr><td>${escHtml(f.ts_utc)}</td><td>${escHtml(f.symbol)}</td><td>${escHtml(f.side)}</td><td>${escHtml(f.qty)}</td><td>${escHtml(f.fill_price ?? '-')}</td><td>${escHtml(f.status)}</td><td>${escHtml(f.reason || '')}</td></tr>`
+        ).join('') || '<tr><td colspan="7">No fills recorded yet</td></tr>';
+
+        const byTime = new Map();
+        for (const p of (Array.isArray(d.equity_curve) ? d.equity_curve : [])) {
+          const t = Math.floor(new Date(p.ts_utc).getTime() / 1000);
+          const v = Number(p.equity);
+          if (Number.isFinite(t) && Number.isFinite(v)) {
+            byTime.set(t, { time: t, value: v });
+          }
+        }
+        const pts = Array.from(byTime.values()).sort((x, y) => x.time - y.time);
+        if (pts.length) series.setData(pts);
+      } catch (err) {
+        setBadge(true, 'SNAPSHOT ERROR: ' + (err && err.message ? err.message : 'unavailable'));
+      }
     }
     refresh();
     setInterval(refresh, 5000);

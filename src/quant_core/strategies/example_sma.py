@@ -27,7 +27,8 @@ class SimpleSmaStrategy:
             quote = quotes_by_symbol.get(sym)
             if quote is None or len(bars) < self.slow:
                 continue
-            closes = [b.adj_close if b.adj_close is not None else b.close for b in bars]
+            ordered = sorted(bars, key=lambda b: b.ts_utc)
+            closes = [b.adj_close if b.adj_close is not None else b.close for b in ordered]
             sma_fast = sum(closes[-self.fast :]) / self.fast
             sma_slow = sum(closes[-self.slow :]) / self.slow
             pos = positions.get(sym)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import math
 from datetime import date
 from pathlib import Path
@@ -46,19 +47,21 @@ class OfflineTearsheetExporter:
 
         stats = self.compute_core_metrics(ret_s)
         bench_stats = self.compute_core_metrics(bench_s) if bench_s is not None and not bench_s.empty else None
+        safe_title = html.escape(title)
         rows = "".join(
-            f"<tr><td>{k}</td><td>{v}</td><td>{bench_stats[k] if bench_stats else '-'}</td></tr>"
+            f"<tr><td>{html.escape(str(k))}</td><td>{html.escape(str(v))}</td>"
+            f"<td>{html.escape(str(bench_stats[k])) if bench_stats else '-'}</td></tr>"
             for k, v in stats.items()
         )
-        html = (
-            f"<!doctype html><html><head><meta charset='utf-8'><title>{title}</title>"
+        html_doc = (
+            f"<!doctype html><html><head><meta charset='utf-8'><title>{safe_title}</title>"
             "<style>body{font-family:system-ui;background:#0f1117;color:#e6edf3;padding:24px}"
             "table{border-collapse:collapse;width:480px}th,td{padding:8px 12px;border:1px solid #30363d;text-align:left}</style>"
-            f"</head><body><h1>{title}</h1>"
+            f"</head><body><h1>{safe_title}</h1>"
             "<table><thead><tr><th>Metric</th><th>Strategy</th><th>Benchmark</th></tr></thead>"
             f"<tbody>{rows}</tbody></table></body></html>"
         )
-        output_html.write_text(html, encoding="utf-8")
+        output_html.write_text(html_doc, encoding="utf-8")
         return output_html
 
     @staticmethod

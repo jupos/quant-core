@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import duckdb
 
 from quant_core.core.models import Bar, Fill, Quote
+from quant_core.core.sessions import ET
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS bars (
@@ -68,11 +70,23 @@ CREATE TABLE IF NOT EXISTS equity_curve (
 """
 
 
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/Inf/-Inf) with None for strict RFC 8259 JSON."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
 def atomic_write_json(path: Path, payload: dict[str, Any], retries: int = 12) -> Path:
     """Windows-safe atomic write retrying transient WinError 5 / file-reader locks."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    clean_payload = _sanitize_json(payload)
+    tmp.write_text(json.dumps(clean_payload, indent=2, default=str, allow_nan=False), encoding="utf-8")
     last_exc: Exception | None = None
     try:
         for attempt in range(retries):
@@ -162,8 +176,8 @@ class BaseStore:
         self, symbol: str, qty: float, avg_entry_price: float, realized_pnl: float, ts_utc: datetime
     ) -> None:
         if abs(qty) < 1e-6:
-            self.conn.execute("DELETE FROM positions WHERE symbol = ?", [symbol])
-            return
+            qty = 0.0
+            avg_entry_price = 0.0
         self.conn.execute(
             """
             INSERT OR REPLACE INTO positions (symbol, qty, avg_entry_price, realized_pnl, updated_utc)
@@ -174,7 +188,8 @@ class BaseStore:
 
     def get_positions(self) -> dict[str, dict[str, Any]]:
         rows = self.conn.execute(
-            "SELECT symbol, qty, avg_entry_price, realized_pnl, updated_utc FROM positions"
+            "SELECT symbol, qty, avg_entry_price, realized_pnl, updated_utc "
+            "FROM positions WHERE ABS(qty) >= 1e-6"
         ).fetchall()
         return {
             r[0]: {
@@ -186,6 +201,41 @@ class BaseStore:
             }
             for r in rows
         }
+
+    def get_position_raw(self, symbol: str) -> dict[str, Any] | None:
+        """Return position row even when flat (qty == 0) to preserve cumulative realized_pnl."""
+        row = self.conn.execute(
+            "SELECT symbol, qty, avg_entry_price, realized_pnl, updated_utc "
+            "FROM positions WHERE symbol = ?",
+            [symbol],
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "symbol": row[0],
+            "qty": float(row[1]),
+            "avg_entry_price": float(row[2]),
+            "realized_pnl": float(row[3]),
+            "updated_utc": row[4],
+        }
+
+    def start_of_day_equity(self, trade_date: date) -> float | None:
+        """Return reference start-of-day equity for `trade_date` (23/5 session starts 21:00 ET prior day)."""
+        sod_utc = datetime.combine(trade_date - timedelta(days=1), dt_time(21, 0), tzinfo=ET).astimezone(timezone.utc)
+        eod_utc = datetime.combine(trade_date, dt_time(21, 0), tzinfo=ET).astimezone(timezone.utc)
+        prev_row = self.conn.execute(
+            "SELECT equity FROM equity_curve WHERE ts_utc < ? ORDER BY ts_utc DESC LIMIT 1",
+            [sod_utc],
+        ).fetchone()
+        if prev_row and prev_row[0] is not None:
+            return float(prev_row[0])
+        today_row = self.conn.execute(
+            "SELECT equity FROM equity_curve WHERE ts_utc >= ? AND ts_utc < ? ORDER BY ts_utc ASC LIMIT 1",
+            [sod_utc, eod_utc],
+        ).fetchone()
+        if today_row and today_row[0] is not None:
+            return float(today_row[0])
+        return None
 
     def net_filled_cashflow(self) -> float:
         row = self.conn.execute(
@@ -211,7 +261,9 @@ class BaseStore:
             "FROM fills ORDER BY ts_utc DESC LIMIT 50"
         ).fetchall()
         eq_rows = self.conn.execute(
-            "SELECT ts_utc, equity FROM equity_curve ORDER BY ts_utc ASC LIMIT 500"
+            "SELECT ts_utc, equity FROM ("
+            "SELECT ts_utc, equity FROM equity_curve ORDER BY ts_utc DESC LIMIT 500"
+            ") sub ORDER BY ts_utc ASC"
         ).fetchall()
         state = {
             "generated_utc": datetime.now(timezone.utc).isoformat(),

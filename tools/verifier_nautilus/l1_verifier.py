@@ -9,6 +9,7 @@ Strictly decoupled from `quant_core.core` live execution:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -34,13 +35,18 @@ def has_nautilus_trader() -> bool:
         return False
 
 
+def _to_utc_ns(ts: datetime) -> int:
+    ts_utc = ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts.astimezone(timezone.utc)
+    return int(ts_utc.timestamp() * 1_000_000_000)
+
+
 def export_quotes_to_parquet(quotes: list[Quote], output_path: Path) -> Path:
     """Write normalized L1 quotes to Parquet ready for NautilusTrader ParquetDataCatalog ingestion."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     rows = [
         {
             "symbol": q.symbol,
-            "ts_event_ns": int(q.ts_utc.timestamp() * 1_000_000_000),
+            "ts_event_ns": _to_utc_ns(q.ts_utc),
             "bid_price": q.bid_price,
             "ask_price": q.ask_price,
             "bid_size": q.bid_size,

@@ -7,7 +7,7 @@ cleanly to official `data.sec.gov` JSON endpoints with built-in <= 8 req/sec rat
 from __future__ import annotations
 
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -49,7 +49,12 @@ class PitEdgarClient:
         clean: list[dict[str, Any]] = []
         for row in filings:
             fdate_raw = row.get("filing_date")
-            fdate = fdate_raw if isinstance(fdate_raw, date) else date.fromisoformat(str(fdate_raw)[:10])
+            if isinstance(fdate_raw, datetime):
+                fdate = fdate_raw.date()
+            elif isinstance(fdate_raw, date):
+                fdate = fdate_raw
+            else:
+                fdate = date.fromisoformat(str(fdate_raw)[:10])
             if start <= fdate <= as_of_date:
                 items = {str(x).strip() for x in (row.get("items") or [])}
                 clean.append(
@@ -93,8 +98,18 @@ class PitEdgarClient:
                 f_dates = recent.get("filingDate") or []
                 f_items = recent.get("items") or []
                 f_acc = recent.get("accessionNumber") or []
+                start_date = as_of_date - timedelta(days=lookback_days)
                 raw_rows: list[dict[str, Any]] = []
-                for i in range(min(100, len(f_forms))):
+                for i in range(len(f_forms)):
+                    if i >= len(f_dates):
+                        break
+                    raw_fdate = str(f_dates[i])
+                    try:
+                        fdate = date.fromisoformat(raw_fdate[:10])
+                    except ValueError:
+                        continue
+                    if fdate < start_date:
+                        break
                     if str(f_forms[i]) not in tracked:
                         continue
                     items_list = f_items[i] if i < len(f_items) and isinstance(f_items[i], list) else []
@@ -103,7 +118,7 @@ class PitEdgarClient:
                             "symbol": sym.upper(),
                             "cik": cik,
                             "form": str(f_forms[i]),
-                            "filing_date": str(f_dates[i]),
+                            "filing_date": raw_fdate,
                             "accession_no": str(f_acc[i]) if i < len(f_acc) else "",
                             "items": items_list,
                         }
